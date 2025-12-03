@@ -102,6 +102,7 @@
 #include "imgui.h"
 #ifndef IMGUI_DISABLE
 #include "imgui_impl_vulkan.h"
+#include "imgui_impl_vulkan_resource_manager.h"
 #include <stdio.h>
 #ifndef IM_MAX
 #define IM_MAX(A, B)    (((A) >= (B)) ? (A) : (B))
@@ -420,6 +421,12 @@ static void check_vk_result(VkResult err)
     if (!bd)
         return;
     ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
+
+    // 使用资源管理器记录错误
+    ImGui_ImplVulkan_ResourceManager* resource_manager = ImGui_ImplVulkan_GetResourceManager();
+    if (resource_manager && err != VK_SUCCESS)
+        resource_manager->RecordError(err, __FILE__, __LINE__);
+
     if (v->CheckVkResultFn)
         v->CheckVkResultFn(err);
 }
@@ -1311,6 +1318,11 @@ void ImGui_ImplVulkan_Shutdown()
     ImGuiIO& io = ImGui::GetIO();
     ImGuiPlatformIO& platform_io = ImGui::GetPlatformIO();
 
+    // 关闭资源管理器
+    ImGui_ImplVulkan_ResourceManager* resource_manager = ImGui_ImplVulkan_GetResourceManager();
+    if (resource_manager)
+        resource_manager->Shutdown();
+
     ImGui_ImplVulkan_DestroyDeviceObjects();
 
     io.BackendRendererName = nullptr;
@@ -1324,6 +1336,12 @@ void ImGui_ImplVulkan_NewFrame()
 {
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
     IM_ASSERT(bd != nullptr && "Context or backend not initialized! Did you call ImGui_ImplVulkan_Init()?");
+
+    // 检查设备状态并处理错误恢复
+    ImGui_ImplVulkan_ResourceManager* resource_manager = ImGui_ImplVulkan_GetResourceManager();
+    if (resource_manager)
+        resource_manager->CheckDeviceStatus();
+
     IM_UNUSED(bd);
 }
 
@@ -1347,9 +1365,35 @@ VkDescriptorSet ImGui_ImplVulkan_AddTexture(VkSampler sampler, VkImageView image
 {
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
     ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
-    VkDescriptorPool pool = bd->DescriptorPool ? bd->DescriptorPool : v->DescriptorPool;
 
-    // Create Descriptor Set:
+    // 使用资源管理器分配描述符集
+    ImGui_ImplVulkan_ResourceManager* resource_manager = ImGui_ImplVulkan_GetResourceManager();
+    if (resource_manager)
+    {
+        VkDescriptorSet descriptor_set = resource_manager->AllocateDescriptorSet(bd->DescriptorSetLayout);
+        if (descriptor_set != VK_NULL_HANDLE)
+        {
+            // 更新描述符集
+            VkDescriptorImageInfo desc_image[1] = {};
+            desc_image[0].sampler = sampler;
+            desc_image[0].imageView = image_view;
+            desc_image[0].imageLayout = image_layout;
+            VkWriteDescriptorSet write_desc[1] = {};
+            write_desc[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write_desc[0].dstSet = descriptor_set;
+            write_desc[0].descriptorCount = 1;
+            write_desc[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            write_desc[0].pImageInfo = desc_image;
+            vkUpdateDescriptorSets(v->Device, 1, write_desc, 0, nullptr);
+
+            // 跟踪纹理资源
+            resource_manager->AddTextureReference(descriptor_set, sampler, image_view);
+            return descriptor_set;
+        }
+    }
+
+    // 备用路径：如果资源管理器不可用，使用原始方法
+    VkDescriptorPool pool = bd->DescriptorPool ? bd->DescriptorPool : v->DescriptorPool;
     VkDescriptorSet descriptor_set;
     {
         VkDescriptorSetAllocateInfo alloc_info = {};
@@ -1361,7 +1405,7 @@ VkDescriptorSet ImGui_ImplVulkan_AddTexture(VkSampler sampler, VkImageView image
         check_vk_result(err);
     }
 
-    // Update the Descriptor Set:
+    // 更新描述符集
     {
         VkDescriptorImageInfo desc_image[1] = {};
         desc_image[0].sampler = sampler;
@@ -1382,6 +1426,17 @@ void ImGui_ImplVulkan_RemoveTexture(VkDescriptorSet descriptor_set)
 {
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
     ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
+
+    // 使用资源管理器释放描述符集
+    ImGui_ImplVulkan_ResourceManager* resource_manager = ImGui_ImplVulkan_GetResourceManager();
+    if (resource_manager)
+    {
+        resource_manager->RemoveTextureReference(descriptor_set);
+        resource_manager->FreeDescriptorSet(descriptor_set);
+        return;
+    }
+
+    // 备用路径：如果资源管理器不可用，使用原始方法
     VkDescriptorPool pool = bd->DescriptorPool ? bd->DescriptorPool : v->DescriptorPool;
     vkFreeDescriptorSets(v->Device, pool, 1, &descriptor_set);
 }
