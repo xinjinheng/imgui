@@ -156,6 +156,57 @@ IMGUI_IMPL_API void             ImGui_ImplVulkan_RemoveTexture(VkDescriptorSet d
 // This is only useful with IMGUI_IMPL_VULKAN_NO_PROTOTYPES / VK_NO_PROTOTYPES
 IMGUI_IMPL_API bool             ImGui_ImplVulkan_LoadFunctions(uint32_t api_version, PFN_vkVoidFunction(*loader_func)(const char* function_name, void* user_data), void* user_data = nullptr);
 
+//-------------------------------------------------------------------------\n// Resource Management & Error Recovery Extensions (NEW)\n//-------------------------------------------------------------------------\n
+// Resource types for tracking
+typedef enum ImGui_ImplVulkan_ResourceType
+{
+    ImGui_ImplVulkan_ResourceType_Texture,
+    ImGui_ImplVulkan_ResourceType_DescriptorSet,
+    ImGui_ImplVulkan_ResourceType_Buffer,
+    ImGui_ImplVulkan_ResourceType_Other
+} ImGui_ImplVulkan_ResourceType;
+
+// Error information structure
+struct ImGui_ImplVulkan_ErrorInfo
+{
+    VkResult Result;                     // Vulkan API result code
+    char FunctionName[64];               // Name of the Vulkan function that failed
+    char Message[256];                   // Detailed error message
+    uint64_t Timestamp;                  // Time when the error occurred
+};
+
+// Resource manager configuration
+struct ImGui_ImplVulkan_ResourceManagerConfig
+{
+    bool EnableResourceTracking;          // Enable detailed resource tracking
+    bool EnableDescriptorSetCaching;      // Enable descriptor set caching
+    uint32_t DescriptorSetCacheSize;     // Maximum size of descriptor set cache
+    bool EnableThreadSafety;             // Enable thread-safe resource operations
+    bool EnableDebugStackTrace;          // Enable debug stack traces for resources
+};
+
+// Extended initialization with resource manager support
+IMGUI_IMPL_API bool             ImGui_ImplVulkan_InitWithResourceManager(ImGui_ImplVulkan_InitInfo* info, const ImGui_ImplVulkan_ResourceManagerConfig* config = nullptr);
+
+// Resource manager configuration
+IMGUI_IMPL_API void             ImGui_ImplVulkan_SetResourceManagerConfig(const ImGui_ImplVulkan_ResourceManagerConfig* config);
+
+// Error query
+IMGUI_IMPL_API const ImGui_ImplVulkan_ErrorInfo* ImGui_ImplVulkan_GetLastError();
+
+// Resource statistics window
+IMGUI_IMPL_API void             ImGui_ImplVulkan_ShowResourceStatsWindow(bool* p_open = nullptr);
+
+// Feature and extension checking
+IMGUI_IMPL_API bool             ImGui_ImplVulkan_CheckFeatureSupport(VkPhysicalDeviceFeatures features);
+IMGUI_IMPL_API bool             ImGui_ImplVulkan_CheckExtensionSupport(const char* extension_name);
+
+// Descriptor pool configuration
+IMGUI_IMPL_API void             ImGui_ImplVulkan_SetDescriptorPoolSize(uint32_t new_size);
+
+// Resource count query
+IMGUI_IMPL_API int              ImGui_ImplVulkan_GetResourceCount(ImGui_ImplVulkan_ResourceType type);
+
 // [BETA] Selected render state data shared with callbacks.
 // This is temporarily stored in GetPlatformIO().Renderer_RenderState during the ImGui_ImplVulkan_RenderDrawData() call.
 // (Please open an issue if you feel you need access to more data)
