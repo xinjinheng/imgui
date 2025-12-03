@@ -146,11 +146,27 @@ IMGUI_IMPL_API void             ImGui_ImplVulkan_CreateMainPipeline(const ImGui_
 // (Advanced) Use e.g. if you need to precisely control the timing of texture updates (e.g. for staged rendering), by setting ImDrawData::Textures = NULL to handle this manually.
 IMGUI_IMPL_API void             ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex);
 
+// Resource management
+struct ImGui_ImplVulkan_ResourceManager;
+
 // Register a texture (VkDescriptorSet == ImTextureID)
 // FIXME: This is experimental in the sense that we are unsure how to best design/tackle this problem
 // Please post to https://github.com/ocornut/imgui/pull/914 if you have suggestions.
 IMGUI_IMPL_API VkDescriptorSet  ImGui_ImplVulkan_AddTexture(VkSampler sampler, VkImageView image_view, VkImageLayout image_layout);
 IMGUI_IMPL_API void             ImGui_ImplVulkan_RemoveTexture(VkDescriptorSet descriptor_set);
+
+// Error handling
+IMGUI_IMPL_API VkResult         ImGui_ImplVulkan_GetLastError();
+IMGUI_IMPL_API const char*      ImGui_ImplVulkan_GetLastErrorString();
+
+// Performance optimization
+IMGUI_IMPL_API void             ImGui_ImplVulkan_SetDescriptorPoolSize(uint32_t size);
+
+// Compatibility
+IMGUI_IMPL_API bool             ImGui_ImplVulkan_CheckFeatureSupport(VkPhysicalDevice physical_device, const char* feature_name);
+
+// Debugging
+IMGUI_IMPL_API void             ImGui_ImplVulkan_ShowResourceStatsWindow();
 
 // Optional: load Vulkan functions with a custom function loader
 // This is only useful with IMGUI_IMPL_VULKAN_NO_PROTOTYPES / VK_NO_PROTOTYPES

@@ -251,6 +251,55 @@ struct ImGui_ImplVulkan_Texture
 };
 
 // Vulkan data
+// Resource tracking structure
+struct ImGui_ImplVulkan_TextureResource
+{
+    VkDescriptorSet DescriptorSet;
+    VkSampler Sampler;
+    VkImageView ImageView;
+    VkImageLayout ImageLayout;
+    int ReferenceCount;
+    bool IsCached;
+
+    ImGui_ImplVulkan_TextureResource()
+        : DescriptorSet(VK_NULL_HANDLE)
+        , Sampler(VK_NULL_HANDLE)
+        , ImageView(VK_NULL_HANDLE)
+        , ImageLayout(VK_IMAGE_LAYOUT_UNDEFINED)
+        , ReferenceCount(0)
+        , IsCached(false)
+    {}
+};
+
+// Resource manager class
+struct ImGui_ImplVulkan_ResourceManager
+{
+    ImGui_ImplVulkan_Data* BackendData;
+    ImVector<ImGui_ImplVulkan_TextureResource> TextureResources;
+    ImVector<VkDescriptorSet> CachedDescriptorSets;
+    uint32_t DescriptorPoolSize;
+    VkResult LastError;
+    char LastErrorString[256];
+
+    ImGui_ImplVulkan_ResourceManager(ImGui_ImplVulkan_Data* bd)
+        : BackendData(bd)
+        , DescriptorPoolSize(IMGUI_IMPL_VULKAN_MINIMUM_IMAGE_SAMPLER_POOL_SIZE)
+        , LastError(VK_SUCCESS)
+    {
+        LastErrorString[0] = '\0';
+    }
+
+    ~ImGui_ImplVulkan_ResourceManager();
+
+    VkDescriptorSet AllocateDescriptorSet();
+    void FreeDescriptorSet(VkDescriptorSet desc_set);
+    VkDescriptorSet AddTexture(VkSampler sampler, VkImageView image_view, VkImageLayout image_layout);
+    void RemoveTexture(VkDescriptorSet desc_set);
+    void SetLastError(VkResult err, const char* msg = nullptr);
+    void ClearLastError();
+    void ShowResourceStatsWindow();
+};
+
 struct ImGui_ImplVulkan_Data
 {
     ImGui_ImplVulkan_InitInfo   VulkanInitInfo;
@@ -263,7 +312,11 @@ struct ImGui_ImplVulkan_Data
     VkShaderModule              ShaderModuleVert;
     VkShaderModule              ShaderModuleFrag;
     VkDescriptorPool            DescriptorPool;
+    VkDescriptorPool            BackupDescriptorPool;
     ImVector<VkFormat>          PipelineRenderingCreateInfoColorAttachmentFormats; // Deep copy of format array
+
+    // Resource management
+    ImGui_ImplVulkan_ResourceManager* ResourceManager;
 
     // Texture management
     VkSampler                   TexSamplerLinear;
@@ -278,8 +331,228 @@ struct ImGui_ImplVulkan_Data
         memset((void*)this, 0, sizeof(*this));
         BufferMemoryAlignment = 256;
         NonCoherentAtomSize = 64;
+        ResourceManager = nullptr;
     }
 };
+
+// Resource manager implementation
+ImGui_ImplVulkan_ResourceManager::~ImGui_ImplVulkan_ResourceManager()
+{
+    // Free all texture resources
+    for (int i = 0; i < TextureResources.Size; i++)
+    {
+        ImGui_ImplVulkan_TextureResource& res = TextureResources[i];
+        if (res.DescriptorSet != VK_NULL_HANDLE)
+        {
+            if (res.IsCached)
+            {
+                // Add to cache instead of freeing immediately
+                CachedDescriptorSets.push_back(res.DescriptorSet);
+            }
+            else
+            {
+                vkFreeDescriptorSets(BackendData->VulkanInitInfo.Device, BackendData->DescriptorPool, 1, &res.DescriptorSet);
+            }
+        }
+    }
+
+    // Free all cached descriptor sets
+    if (!CachedDescriptorSets.empty())
+    {
+        vkFreeDescriptorSets(BackendData->VulkanInitInfo.Device, BackendData->DescriptorPool, (uint32_t)CachedDescriptorSets.Size, CachedDescriptorSets.Data);
+        CachedDescriptorSets.clear();
+    }
+
+    TextureResources.clear();
+}
+
+VkDescriptorSet ImGui_ImplVulkan_ResourceManager::AllocateDescriptorSet()
+{
+    // Try to use a cached descriptor set first
+    if (!CachedDescriptorSets.empty())
+    {
+        VkDescriptorSet desc_set = CachedDescriptorSets.back();
+        CachedDescriptorSets.pop_back();
+        return desc_set;
+    }
+
+    // If no cached sets available, allocate a new one
+    VkDescriptorSet descriptor_set;
+    VkDescriptorSetAllocateInfo alloc_info = {};
+    alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    alloc_info.descriptorPool = BackendData->DescriptorPool;
+    alloc_info.descriptorSetCount = 1;
+    alloc_info.pSetLayouts = &BackendData->DescriptorSetLayout;
+
+    // Try allocation up to 3 times
+    for (int i = 0; i < 3; i++)
+    {
+        VkResult err = vkAllocateDescriptorSets(BackendData->VulkanInitInfo.Device, &alloc_info, &descriptor_set);
+        if (err == VK_SUCCESS)
+        {
+            ClearLastError();
+            return descriptor_set;
+        }
+
+        // If allocation failed, try backup descriptor pool
+        if (err == VK_ERROR_OUT_OF_POOL_MEMORY || err == VK_ERROR_FRAGMENTED_POOL)
+        {
+            if (BackendData->BackupDescriptorPool != VK_NULL_HANDLE)
+            {
+                alloc_info.descriptorPool = BackendData->BackupDescriptorPool;
+                err = vkAllocateDescriptorSets(BackendData->VulkanInitInfo.Device, &alloc_info, &descriptor_set);
+                if (err == VK_SUCCESS)
+                {
+                    ClearLastError();
+                    return descriptor_set;
+                }
+            }
+        }
+
+        // Wait a bit before retrying
+        if (i < 2)
+        {
+            Sleep(1); // Sleep for 1 millisecond
+        }
+    }
+
+    // If all attempts failed, set error and return null
+    SetLastError(VK_ERROR_OUT_OF_POOL_MEMORY, "Failed to allocate descriptor set after 3 attempts");
+    return VK_NULL_HANDLE;
+}
+
+void ImGui_ImplVulkan_ResourceManager::FreeDescriptorSet(VkDescriptorSet desc_set)
+{
+    // Add to cache instead of freeing immediately
+    CachedDescriptorSets.push_back(desc_set);
+}
+
+VkDescriptorSet ImGui_ImplVulkan_ResourceManager::AddTexture(VkSampler sampler, VkImageView image_view, VkImageLayout image_layout)
+{
+    ImGui_ImplVulkan_InitInfo* v = &BackendData->VulkanInitInfo;
+
+    // Allocate a descriptor set
+    VkDescriptorSet descriptor_set = AllocateDescriptorSet();
+    if (descriptor_set == VK_NULL_HANDLE)
+    {
+        return VK_NULL_HANDLE;
+    }
+
+    // Update the descriptor set
+    VkDescriptorImageInfo desc_image[1] = {};
+    desc_image[0].sampler = sampler;
+    desc_image[0].imageView = image_view;
+    desc_image[0].imageLayout = image_layout;
+    VkWriteDescriptorSet write_desc[1] = {};
+    write_desc[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write_desc[0].dstSet = descriptor_set;
+    write_desc[0].dstBinding = 0;
+    write_desc[0].dstArrayElement = 0;
+    write_desc[0].descriptorCount = 1;
+    write_desc[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write_desc[0].pImageInfo = desc_image;
+    vkUpdateDescriptorSets(v->Device, 1, write_desc, 0, nullptr);
+
+    // Create a new texture resource
+    ImGui_ImplVulkan_TextureResource res;
+    res.DescriptorSet = descriptor_set;
+    res.Sampler = sampler;
+    res.ImageView = image_view;
+    res.ImageLayout = image_layout;
+    res.ReferenceCount = 1;
+    res.IsCached = false;
+
+    // Add to resource list
+    TextureResources.push_back(res);
+
+    ClearLastError();
+    return descriptor_set;
+}
+
+void ImGui_ImplVulkan_ResourceManager::RemoveTexture(VkDescriptorSet desc_set)
+{
+    // Find the texture resource in the list
+    for (int i = 0; i < TextureResources.Size; i++)
+    {
+        ImGui_ImplVulkan_TextureResource& res = TextureResources[i];
+        if (res.DescriptorSet == desc_set)
+        {
+            // Decrement reference count
+            res.ReferenceCount--;
+
+            // If reference count reaches zero, free the resource
+            if (res.ReferenceCount <= 0)
+            {
+                // Free the descriptor set
+                FreeDescriptorSet(res.DescriptorSet);
+
+                // Remove the resource from the list
+                TextureResources.erase(i);
+            }
+
+            return;
+        }
+    }
+
+    // If descriptor set not found, just free it directly
+    FreeDescriptorSet(desc_set);
+}
+
+void ImGui_ImplVulkan_ResourceManager::SetLastError(VkResult err, const char* msg)
+{
+    LastError = err;
+    if (msg != nullptr)
+    {
+        strncpy(LastErrorString, msg, sizeof(LastErrorString) - 1);
+        LastErrorString[sizeof(LastErrorString) - 1] = '\0';
+    }
+    else
+    {
+        // Convert VkResult to string
+        switch (err)
+        {
+        case VK_SUCCESS: strcpy(LastErrorString, "Success"); break;
+        case VK_NOT_READY: strcpy(LastErrorString, "Not ready"); break;
+        case VK_TIMEOUT: strcpy(LastErrorString, "Timeout"); break;
+        case VK_EVENT_SET: strcpy(LastErrorString, "Event set"); break;
+        case VK_EVENT_RESET: strcpy(LastErrorString, "Event reset"); break;
+        case VK_INCOMPLETE: strcpy(LastErrorString, "Incomplete"); break;
+        case VK_ERROR_OUT_OF_HOST_MEMORY: strcpy(LastErrorString, "Out of host memory"); break;
+        case VK_ERROR_OUT_OF_DEVICE_MEMORY: strcpy(LastErrorString, "Out of device memory"); break;
+        case VK_ERROR_INITIALIZATION_FAILED: strcpy(LastErrorString, "Initialization failed"); break;
+        case VK_ERROR_DEVICE_LOST: strcpy(LastErrorString, "Device lost"); break;
+        case VK_ERROR_MEMORY_MAP_FAILED: strcpy(LastErrorString, "Memory map failed"); break;
+        case VK_ERROR_LAYER_NOT_PRESENT: strcpy(LastErrorString, "Layer not present"); break;
+        case VK_ERROR_EXTENSION_NOT_PRESENT: strcpy(LastErrorString, "Extension not present"); break;
+        case VK_ERROR_FEATURE_NOT_PRESENT: strcpy(LastErrorString, "Feature not present"); break;
+        case VK_ERROR_INCOMPATIBLE_DRIVER: strcpy(LastErrorString, "Incompatible driver"); break;
+        case VK_ERROR_TOO_MANY_OBJECTS: strcpy(LastErrorString, "Too many objects"); break;
+        case VK_ERROR_FORMAT_NOT_SUPPORTED: strcpy(LastErrorString, "Format not supported"); break;
+        case VK_ERROR_FRAGMENTED_POOL: strcpy(LastErrorString, "Fragmented pool"); break;
+        case VK_ERROR_OUT_OF_POOL_MEMORY: strcpy(LastErrorString, "Out of pool memory"); break;
+        default: sprintf(LastErrorString, "Unknown error (code: %d)", err); break;
+        }
+    }
+}
+
+void ImGui_ImplVulkan_ResourceManager::ClearLastError()
+{
+    LastError = VK_SUCCESS;
+    LastErrorString[0] = '\0';
+}
+
+void ImGui_ImplVulkan_ResourceManager::ShowResourceStatsWindow()
+{
+    ImGui::Begin("Vulkan Resource Stats");
+    ImGui::Text("Texture Resources: %d", TextureResources.Size);
+    ImGui::Text("Cached Descriptor Sets: %d", CachedDescriptorSets.Size);
+    ImGui::Text("Descriptor Pool Size: %d", DescriptorPoolSize);
+    if (LastError != VK_SUCCESS)
+    {
+        ImGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "Last Error: %s", LastErrorString);
+    }
+    ImGui::End();
+}
 
 //-----------------------------------------------------------------------------
 // SHADERS
@@ -1087,6 +1360,18 @@ bool ImGui_ImplVulkan_CreateDeviceObjects()
 
         err = vkCreateDescriptorPool(v->Device, &pool_info, v->Allocator, &bd->DescriptorPool);
         check_vk_result(err);
+
+        // 创建备用描述符池
+        VkDescriptorPoolSize backup_pool_size = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, v->DescriptorPoolSize };
+        VkDescriptorPoolCreateInfo backup_pool_info = {};
+        backup_pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        backup_pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+        backup_pool_info.maxSets = v->DescriptorPoolSize;
+        backup_pool_info.poolSizeCount = 1;
+        backup_pool_info.pPoolSizes = &backup_pool_size;
+
+        err = vkCreateDescriptorPool(v->Device, &backup_pool_info, v->Allocator, &bd->BackupDescriptorPool);
+        check_vk_result(err);
     }
 
     if (!bd->PipelineLayout)
@@ -1186,6 +1471,7 @@ void    ImGui_ImplVulkan_DestroyDeviceObjects()
     if (bd->PipelineLayout)       { vkDestroyPipelineLayout(v->Device, bd->PipelineLayout, v->Allocator); bd->PipelineLayout = VK_NULL_HANDLE; }
     if (bd->Pipeline)             { vkDestroyPipeline(v->Device, bd->Pipeline, v->Allocator); bd->Pipeline = VK_NULL_HANDLE; }
     if (bd->DescriptorPool)       { vkDestroyDescriptorPool(v->Device, bd->DescriptorPool, v->Allocator); bd->DescriptorPool = VK_NULL_HANDLE; }
+    if (bd->BackupDescriptorPool)  { vkDestroyDescriptorPool(v->Device, bd->BackupDescriptorPool, v->Allocator); bd->BackupDescriptorPool = VK_NULL_HANDLE; }
 }
 
 #ifdef IMGUI_IMPL_VULKAN_HAS_DYNAMIC_RENDERING
@@ -1301,6 +1587,10 @@ bool    ImGui_ImplVulkan_Init(ImGui_ImplVulkan_InitInfo* info)
     if (!ImGui_ImplVulkan_CreateDeviceObjects())
         IM_ASSERT(0 && "ImGui_ImplVulkan_CreateDeviceObjects() failed!"); // <- Can't be hit yet.
 
+    // 初始化资源管理器
+    ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
+    bd->ResourceManager = IM_NEW(ImGui_ImplVulkan_ResourceManager)(bd);
+
     return true;
 }
 
@@ -1310,6 +1600,9 @@ void ImGui_ImplVulkan_Shutdown()
     IM_ASSERT(bd != nullptr && "No renderer backend to shutdown, or already shutdown?");
     ImGuiIO& io = ImGui::GetIO();
     ImGuiPlatformIO& platform_io = ImGui::GetPlatformIO();
+
+    // 清理资源管理器
+    IM_DELETE(bd->ResourceManager);
 
     ImGui_ImplVulkan_DestroyDeviceObjects();
 
@@ -1346,44 +1639,13 @@ void ImGui_ImplVulkan_SetMinImageCount(uint32_t min_image_count)
 VkDescriptorSet ImGui_ImplVulkan_AddTexture(VkSampler sampler, VkImageView image_view, VkImageLayout image_layout)
 {
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
-    ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
-    VkDescriptorPool pool = bd->DescriptorPool ? bd->DescriptorPool : v->DescriptorPool;
-
-    // Create Descriptor Set:
-    VkDescriptorSet descriptor_set;
-    {
-        VkDescriptorSetAllocateInfo alloc_info = {};
-        alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        alloc_info.descriptorPool = pool;
-        alloc_info.descriptorSetCount = 1;
-        alloc_info.pSetLayouts = &bd->DescriptorSetLayout;
-        VkResult err = vkAllocateDescriptorSets(v->Device, &alloc_info, &descriptor_set);
-        check_vk_result(err);
-    }
-
-    // Update the Descriptor Set:
-    {
-        VkDescriptorImageInfo desc_image[1] = {};
-        desc_image[0].sampler = sampler;
-        desc_image[0].imageView = image_view;
-        desc_image[0].imageLayout = image_layout;
-        VkWriteDescriptorSet write_desc[1] = {};
-        write_desc[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        write_desc[0].dstSet = descriptor_set;
-        write_desc[0].descriptorCount = 1;
-        write_desc[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        write_desc[0].pImageInfo = desc_image;
-        vkUpdateDescriptorSets(v->Device, 1, write_desc, 0, nullptr);
-    }
-    return descriptor_set;
+    return bd->ResourceManager->AddTexture(sampler, image_view, image_layout);
 }
 
 void ImGui_ImplVulkan_RemoveTexture(VkDescriptorSet descriptor_set)
 {
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
-    ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
-    VkDescriptorPool pool = bd->DescriptorPool ? bd->DescriptorPool : v->DescriptorPool;
-    vkFreeDescriptorSets(v->Device, pool, 1, &descriptor_set);
+    bd->ResourceManager->RemoveTexture(descriptor_set);
 }
 
 void ImGui_ImplVulkan_DestroyFrameRenderBuffers(VkDevice device, ImGui_ImplVulkan_FrameRenderBuffers* buffers, const VkAllocationCallbacks* allocator)
